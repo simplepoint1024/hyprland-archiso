@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cat <<'EOF'
+Hyprland Arch ISO
+-----------------
+
+This ISO installs a portable Arch Linux + Hyprland setup based on the current desktop profile.
+
+Run:
+  hyprland-iso-installer
+
+Useful package manifests inside the live system:
+  /usr/local/share/hyprland-iso/packages/target-core.x86_64
+  /usr/local/share/hyprland-iso/packages/target-optional.x86_64
+  /usr/local/share/hyprland-iso/packages/aur-optional.txt
+EOF
+
+echo
+echo "Detected disks:"
+lsblk -dpno NAME,SIZE,MODEL,TRAN | sed 's/^/  /'
+echo

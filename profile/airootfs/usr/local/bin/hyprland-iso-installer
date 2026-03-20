@@ -1,0 +1,853 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ASSET_DIR="/usr/local/share/hyprland-iso"
+TARGET_CORE="$ASSET_DIR/packages/target-core.x86_64"
+TARGET_OPTIONAL="$ASSET_DIR/packages/target-optional.x86_64"
+UEFI_BOOTLOADER_ID="HyprlandArch"
+BIOS_BOOT_GUID="21686148-6449-6e6f-744e-656564454649"
+
+INSTALL_MODE=""
+FIRMWARE_MODE=""
+TARGET_DISK=""
+BOOT_DISK=""
+ROOT_PART=""
+ROOT_FS_TYPE=""
+ROOT_FORMAT=0
+ROOT_SUBVOL=""
+ROOT_HOME_SUBVOL=""
+BOOT_PART=""
+BOOT_FS_TYPE=""
+BOOT_FORMAT=0
+EFI_PART=""
+EFI_FORMAT=0
+USE_SEPARATE_HOME=0
+HOME_PART=""
+HOME_FORMAT=0
+HOME_FS_TYPE=""
+HOME_SUBVOL=""
+SWAP_MODE="none"
+SWAP_SIZE_GIB=0
+SWAP_PART=""
+SWAP_FORMAT=0
+
+log() {
+  printf '==> %s\n' "$*"
+}
+
+fail() {
+  printf 'ERROR: %s\n' "$*" >&2
+  exit 1
+}
+
+require_root() {
+  [ "$(id -u)" -eq 0 ] || fail "Run this installer as root."
+}
+
+require_files() {
+  [ -r "$TARGET_CORE" ] || fail "Missing package manifest: $TARGET_CORE"
+  [ -r /etc/skel/.config/hypr/hyprland.conf ] || fail "Missing staged Hyprland config in /etc/skel."
+  [ -r /etc/greetd/config.toml ] || fail "Missing greetd config in /etc/greetd."
+}
+
+require_commands() {
+  local cmd
+
+  for cmd in \
+    arch-chroot blkid btrfs chpasswd fallocate genfstab grub-install grub-mkconfig \
+    lsblk mkswap mount mountpoint mkfs.btrfs mkfs.ext4 mkfs.fat pacstrap partprobe \
+    sgdisk udevadm umount useradd
+  do
+    command -v "$cmd" >/dev/null 2>&1 || fail "Required command not found: $cmd"
+  done
+}
+
+ask() {
+  local prompt="$1"
+  local default="${2-}"
+  local reply
+
+  if [ -n "$default" ]; then
+    read -r -p "$prompt [$default]: " reply
+    reply="${reply:-$default}"
+  else
+    read -r -p "$prompt: " reply
+  fi
+
+  printf '%s' "$reply"
+}
+
+ask_secret() {
+  local prompt="$1"
+  local first second
+
+  while true; do
+    read -r -s -p "$prompt: " first
+    echo
+    [ -n "$first" ] || {
+      echo "Password cannot be empty." >&2
+      continue
+    }
+    read -r -s -p "Confirm $prompt: " second
+    echo
+    if [ "$first" = "$second" ]; then
+      printf '%s' "$first"
+      return 0
+    fi
+    echo "Passwords do not match." >&2
+  done
+}
+
+confirm() {
+  local prompt="$1"
+  local reply
+
+  read -r -p "$prompt [y/N]: " reply
+  [[ "$reply" =~ ^[Yy]([Ee][Ss])?$ ]]
+}
+
+load_packages() {
+  local file="$1"
+  local -n out_ref="$2"
+
+  mapfile -t out_ref < <(grep -Ev '^\s*(#|$)' "$file")
+}
+
+detect_firmware_mode() {
+  if [ -d /sys/firmware/efi ]; then
+    printf 'uefi'
+  else
+    printf 'bios'
+  fi
+}
+
+detect_fstype() {
+  lsblk -no FSTYPE "$1" 2>/dev/null | head -n 1 | tr -d '[:space:]'
+}
+
+partition_suffix() {
+  case "$1" in
+    *nvme*|*mmcblk*|*loop*) printf 'p' ;;
+    *) printf '' ;;
+  esac
+}
+
+parent_disk() {
+  local device="$1"
+  local parent
+
+  parent="$(lsblk -no PKNAME "$device" 2>/dev/null | head -n 1 | tr -d '[:space:]')"
+  if [ -n "$parent" ]; then
+    printf '/dev/%s' "$parent"
+  else
+    printf '%s' "$device"
+  fi
+}
+
+disk_pttype() {
+  lsblk -dno PTTYPE "$1" 2>/dev/null | head -n 1 | tr -d '[:space:]'
+}
+
+has_bios_boot_partition() {
+  local disk="$1"
+
+  lsblk -prno PARTTYPE "$disk" 2>/dev/null | grep -qi "^$BIOS_BOOT_GUID$"
+}
+
+pick_install_mode() {
+  local mode
+
+  while true; do
+    mode="$(ask "Partition mode (simple/custom)" "custom")"
+    case "$mode" in
+      simple|custom)
+        printf '%s' "$mode"
+        return 0
+        ;;
+      *)
+        echo "Choose simple or custom." >&2
+        ;;
+    esac
+  done
+}
+
+pick_disk() {
+  local prompt="${1:-Target disk}"
+  local disk
+
+  echo "Available disks:"
+  lsblk -dpno NAME,SIZE,MODEL,TRAN | sed 's/^/  /'
+  echo
+
+  while true; do
+    disk="$(ask "$prompt (for example /dev/sda or /dev/nvme0n1)")"
+    [ -b "$disk" ] && {
+      printf '%s' "$disk"
+      return 0
+    }
+    echo "That is not a valid block device." >&2
+  done
+}
+
+pick_partition() {
+  local prompt="$1"
+  local part
+
+  echo "Available block devices:"
+  lsblk -pno NAME,SIZE,FSTYPE,TYPE,MOUNTPOINT | sed 's/^/  /'
+  echo
+
+  while true; do
+    part="$(ask "$prompt")"
+    [ -b "$part" ] && {
+      printf '%s' "$part"
+      return 0
+    }
+    echo "That is not a valid block device." >&2
+  done
+}
+
+pick_filesystem() {
+  local prompt="${1:-Filesystem}"
+  local default="${2:-ext4}"
+  local fs_type
+
+  while true; do
+    fs_type="$(ask "$prompt (ext4/btrfs)" "$default")"
+    case "$fs_type" in
+      ext4|btrfs)
+        printf '%s' "$fs_type"
+        return 0
+        ;;
+      *)
+        echo "Choose ext4 or btrfs." >&2
+        ;;
+    esac
+  done
+}
+
+pick_swap_size() {
+  local size
+
+  while true; do
+    size="$(ask "Swap size in GiB (0 disables swap)" "8")"
+    [[ "$size" =~ ^[0-9]+$ ]] && {
+      printf '%s' "$size"
+      return 0
+    }
+    echo "Enter a whole number." >&2
+  done
+}
+
+pick_swap_mode() {
+  local allow_partition="$1"
+  local prompt mode
+
+  if [ "$allow_partition" -eq 1 ]; then
+    prompt="Swap mode (none/file/partition)"
+  else
+    prompt="Swap mode (none/file)"
+  fi
+
+  while true; do
+    mode="$(ask "$prompt" "file")"
+    case "$mode" in
+      none|file)
+        printf '%s' "$mode"
+        return 0
+        ;;
+      partition)
+        [ "$allow_partition" -eq 1 ] && {
+          printf '%s' "$mode"
+          return 0
+        }
+        echo "Swap partition mode is only available in custom mode." >&2
+        ;;
+      *)
+        echo "Choose none, file, or partition." >&2
+        ;;
+    esac
+  done
+}
+
+validate_hostname() {
+  [[ "$1" =~ ^[a-zA-Z0-9][a-zA-Z0-9-]{0,62}$ ]]
+}
+
+validate_username() {
+  [[ "$1" =~ ^[a-z_][a-z0-9_-]*$ ]]
+}
+
+safe_unmount() {
+  if mountpoint -q /mnt; then
+    umount -R /mnt || fail "Failed to unmount /mnt. Please close any shells using it."
+  fi
+}
+
+format_partition() {
+  local device="$1"
+  local fs_type="$2"
+
+  case "$fs_type" in
+    ext4)
+      mkfs.ext4 -F "$device"
+      ;;
+    btrfs)
+      mkfs.btrfs -f "$device"
+      ;;
+    *)
+      fail "Unsupported filesystem for formatting: $fs_type"
+      ;;
+  esac
+}
+
+mount_partition() {
+  local device="$1"
+  local mountpoint="$2"
+  local subvol="${3-}"
+
+  mkdir -p "$mountpoint"
+  if [ -n "$subvol" ]; then
+    mount -o "noatime,compress=zstd,subvol=$subvol" "$device" "$mountpoint"
+  else
+    mount "$device" "$mountpoint"
+  fi
+}
+
+format_and_mount_root() {
+  if [ "$ROOT_FORMAT" -eq 1 ]; then
+    if [ "$ROOT_FS_TYPE" = "btrfs" ]; then
+      format_partition "$ROOT_PART" "$ROOT_FS_TYPE"
+      mount "$ROOT_PART" /mnt
+      btrfs subvolume create /mnt/@
+      if [ "$USE_SEPARATE_HOME" -eq 0 ]; then
+        btrfs subvolume create /mnt/@home
+        ROOT_HOME_SUBVOL="@home"
+      fi
+      umount /mnt
+      ROOT_SUBVOL="@"
+    else
+      format_partition "$ROOT_PART" "$ROOT_FS_TYPE"
+      ROOT_SUBVOL=""
+      ROOT_HOME_SUBVOL=""
+    fi
+  fi
+
+  mount_partition "$ROOT_PART" /mnt "$ROOT_SUBVOL"
+  mkdir -p /mnt/home
+
+  if [ "$USE_SEPARATE_HOME" -eq 0 ] && [ -n "$ROOT_HOME_SUBVOL" ]; then
+    mount_partition "$ROOT_PART" /mnt/home "$ROOT_HOME_SUBVOL"
+  fi
+}
+
+format_and_mount_home() {
+  if [ "$USE_SEPARATE_HOME" -eq 0 ]; then
+    return 0
+  fi
+
+  if [ "$HOME_FORMAT" -eq 1 ]; then
+    if [ "$HOME_FS_TYPE" = "btrfs" ]; then
+      format_partition "$HOME_PART" "$HOME_FS_TYPE"
+      mkdir -p /mnt/.home-btrfs-tmp
+      mount "$HOME_PART" /mnt/.home-btrfs-tmp
+      btrfs subvolume create /mnt/.home-btrfs-tmp/@home
+      umount /mnt/.home-btrfs-tmp
+      rmdir /mnt/.home-btrfs-tmp
+      HOME_SUBVOL="@home"
+    else
+      format_partition "$HOME_PART" "$HOME_FS_TYPE"
+      HOME_SUBVOL=""
+    fi
+  fi
+
+  mount_partition "$HOME_PART" /mnt/home "$HOME_SUBVOL"
+}
+
+format_and_mount_boot() {
+  [ -n "$BOOT_PART" ] || fail "No /boot partition was selected."
+
+  if [ "$BOOT_FORMAT" -eq 1 ]; then
+    format_partition "$BOOT_PART" "$BOOT_FS_TYPE"
+  fi
+
+  mount_partition "$BOOT_PART" /mnt/boot
+}
+
+format_and_mount_efi() {
+  if [ "$FIRMWARE_MODE" != "uefi" ]; then
+    return 0
+  fi
+
+  [ -n "$EFI_PART" ] || fail "No EFI System Partition was selected."
+
+  if [ "$EFI_FORMAT" -eq 1 ]; then
+    mkfs.fat -F32 "$EFI_PART"
+  fi
+
+  mkdir -p /mnt/boot/efi
+  mount "$EFI_PART" /mnt/boot/efi
+}
+
+prepare_simple_layout() {
+  local disk="$1"
+  local root_fs_type="$2"
+  local mode="$3"
+  local suffix="$4"
+
+  TARGET_DISK="$disk"
+  BOOT_DISK="$disk"
+  ROOT_FS_TYPE="$root_fs_type"
+  ROOT_FORMAT=1
+  ROOT_SUBVOL=""
+  ROOT_HOME_SUBVOL=""
+  USE_SEPARATE_HOME=0
+  HOME_PART=""
+  HOME_FORMAT=0
+  HOME_FS_TYPE=""
+  HOME_SUBVOL=""
+  BOOT_FS_TYPE="ext4"
+  BOOT_FORMAT=1
+  EFI_PART=""
+  EFI_FORMAT=0
+
+  log "Wiping partition table on $disk"
+  sgdisk --zap-all "$disk"
+
+  if [ "$mode" = "uefi" ]; then
+    log "Creating GPT layout for UEFI boot"
+    sgdisk \
+      -n 1:1MiB:+1GiB -t 1:ef00 -c 1:"EFI System" \
+      -n 2:0:+2GiB -t 2:8300 -c 2:"Linux boot" \
+      -n 3:0:0 -t 3:8300 -c 3:"Linux root" \
+      "$disk"
+    EFI_PART="${disk}${suffix}1"
+    BOOT_PART="${disk}${suffix}2"
+    ROOT_PART="${disk}${suffix}3"
+    EFI_FORMAT=1
+  else
+    log "Creating GPT layout for BIOS boot"
+    sgdisk \
+      -n 1:1MiB:+1MiB -t 1:ef02 -c 1:"BIOS boot" \
+      -n 2:0:+2GiB -t 2:8300 -c 2:"Linux boot" \
+      -n 3:0:0 -t 3:8300 -c 3:"Linux root" \
+      "$disk"
+    BOOT_PART="${disk}${suffix}2"
+    ROOT_PART="${disk}${suffix}3"
+  fi
+
+  partprobe "$disk"
+  udevadm settle
+
+  format_and_mount_root
+  format_and_mount_home
+  format_and_mount_boot
+  format_and_mount_efi
+}
+
+collect_custom_layout() {
+  local existing_root_fs existing_boot_fs existing_home_fs
+
+  ROOT_PART="$(pick_partition "Root partition")"
+  existing_root_fs="$(detect_fstype "$ROOT_PART")"
+  ROOT_FORMAT=0
+  ROOT_SUBVOL=""
+  ROOT_HOME_SUBVOL=""
+
+  if confirm "Format root partition $ROOT_PART?"; then
+    ROOT_FORMAT=1
+    ROOT_FS_TYPE="$(pick_filesystem "Root filesystem" "${existing_root_fs:-ext4}")"
+  else
+    ROOT_FS_TYPE="${existing_root_fs:-$(pick_filesystem "Existing root filesystem" "ext4")}"
+    if [ "$ROOT_FS_TYPE" = "btrfs" ]; then
+      ROOT_SUBVOL="$(ask "Root btrfs subvolume (blank uses the default subvolume)")"
+    fi
+  fi
+
+  BOOT_PART="$(pick_partition "/boot partition")"
+  existing_boot_fs="$(detect_fstype "$BOOT_PART")"
+  BOOT_FORMAT=0
+  BOOT_FS_TYPE=""
+  if confirm "Format /boot partition $BOOT_PART?"; then
+    BOOT_FORMAT=1
+    BOOT_FS_TYPE="$(pick_filesystem "Boot filesystem" "${existing_boot_fs:-ext4}")"
+  fi
+
+  if [ "$FIRMWARE_MODE" = "uefi" ]; then
+    EFI_PART="$(pick_partition "EFI System Partition")"
+    EFI_FORMAT=0
+    if confirm "Format EFI partition $EFI_PART as FAT32?"; then
+      EFI_FORMAT=1
+    fi
+  else
+    EFI_PART=""
+    EFI_FORMAT=0
+    BOOT_DISK="$(pick_disk "Disk to install the BIOS bootloader onto")"
+  fi
+
+  USE_SEPARATE_HOME=0
+  HOME_PART=""
+  HOME_FORMAT=0
+  HOME_FS_TYPE=""
+  HOME_SUBVOL=""
+
+  if confirm "Use a separate /home partition?"; then
+    USE_SEPARATE_HOME=1
+    HOME_PART="$(pick_partition "/home partition")"
+    existing_home_fs="$(detect_fstype "$HOME_PART")"
+    if confirm "Format /home partition $HOME_PART?"; then
+      HOME_FORMAT=1
+      HOME_FS_TYPE="$(pick_filesystem "Home filesystem" "${existing_home_fs:-ext4}")"
+    else
+      HOME_FS_TYPE="${existing_home_fs:-$(pick_filesystem "Existing /home filesystem" "ext4")}"
+      if [ "$HOME_FS_TYPE" = "btrfs" ]; then
+        HOME_SUBVOL="$(ask "Home btrfs subvolume (blank uses the default subvolume)")"
+      fi
+    fi
+  elif [ "$ROOT_FORMAT" -eq 0 ] && [ "$ROOT_FS_TYPE" = "btrfs" ]; then
+    ROOT_HOME_SUBVOL="$(ask "Home subvolume on the root btrfs filesystem (blank keeps /home inside root)")"
+  fi
+
+  case "$SWAP_MODE" in
+    partition)
+      SWAP_PART="$(pick_partition "Swap partition")"
+      SWAP_FORMAT=0
+      if confirm "Format swap partition $SWAP_PART?"; then
+        SWAP_FORMAT=1
+      fi
+      ;;
+    *)
+      SWAP_PART=""
+      SWAP_FORMAT=0
+      ;;
+  esac
+}
+
+prepare_custom_layout() {
+  format_and_mount_root
+  format_and_mount_home
+  format_and_mount_boot
+  format_and_mount_efi
+}
+
+configure_locale() {
+  local locale="$1"
+  local escaped_locale
+
+  escaped_locale="${locale//./\\.}"
+  if grep -Fq "#$locale UTF-8" /mnt/etc/locale.gen; then
+    sed -i "/^#${escaped_locale} UTF-8$/s/^#//" /mnt/etc/locale.gen
+  elif ! grep -Fq "$locale UTF-8" /mnt/etc/locale.gen; then
+    echo "$locale UTF-8" >> /mnt/etc/locale.gen
+  fi
+
+  echo "LANG=$locale" > /mnt/etc/locale.conf
+  arch-chroot /mnt locale-gen
+}
+
+configure_identity() {
+  local hostname="$1"
+  local timezone="$2"
+  local locale="$3"
+  local keymap="$4"
+
+  echo "$hostname" > /mnt/etc/hostname
+  cat > /mnt/etc/hosts <<EOF
+127.0.0.1 localhost
+::1       localhost
+127.0.1.1 $hostname.localdomain $hostname
+EOF
+
+  ln -sf "/usr/share/zoneinfo/$timezone" /mnt/etc/localtime
+  arch-chroot /mnt hwclock --systohc
+  configure_locale "$locale"
+  echo "KEYMAP=$keymap" > /mnt/etc/vconsole.conf
+}
+
+install_target_packages() {
+  local include_optional="$1"
+  local -a core_packages optional_packages
+
+  load_packages "$TARGET_CORE" core_packages
+  if [ "$include_optional" -eq 1 ]; then
+    load_packages "$TARGET_OPTIONAL" optional_packages
+  else
+    optional_packages=()
+  fi
+
+  log "Installing target packages"
+  pacstrap -K /mnt "${core_packages[@]}" "${optional_packages[@]}"
+}
+
+copy_overlay() {
+  log "Copying Hyprland configuration overlay"
+  mkdir -p /mnt/usr/local/bin /mnt/usr/local/share /mnt/etc/greetd /mnt/etc/skel
+  cp -a /usr/local/share/hyprland-iso /mnt/usr/local/share/
+  cp -a /etc/skel/. /mnt/etc/skel/
+  find /usr/local/bin -maxdepth 1 -type f \( -name 'hypr-*' -o -name 'waybar-copilot-quota' \) -exec cp -a {} /mnt/usr/local/bin/ \;
+  cp -a /etc/greetd/config.toml /mnt/etc/greetd/config.toml
+}
+
+configure_users() {
+  local username="$1"
+  local root_password="$2"
+  local user_password="$3"
+
+  arch-chroot /mnt useradd -m -G wheel,audio,video,input -s /bin/bash "$username"
+  printf 'root:%s\n' "$root_password" | arch-chroot /mnt chpasswd
+  printf '%s:%s\n' "$username" "$user_password" | arch-chroot /mnt chpasswd
+  install -Dm644 /dev/null /mnt/etc/sudoers.d/10-wheel
+  echo '%wheel ALL=(ALL:ALL) ALL' > /mnt/etc/sudoers.d/10-wheel
+  chmod 440 /mnt/etc/sudoers.d/10-wheel
+  cp -an /mnt/etc/skel/. "/mnt/home/$username/"
+  chown -R "$username:$username" "/mnt/home/$username"
+}
+
+configure_swap() {
+  local uuid
+
+  case "$SWAP_MODE" in
+    none)
+      return 0
+      ;;
+    file)
+      [ "$SWAP_SIZE_GIB" -gt 0 ] || return 0
+      log "Creating swapfile (${SWAP_SIZE_GIB}GiB)"
+      if [ "$ROOT_FS_TYPE" = "btrfs" ]; then
+        arch-chroot /mnt btrfs filesystem mkswapfile --size "${SWAP_SIZE_GIB}g" /swapfile
+      else
+        arch-chroot /mnt fallocate -l "${SWAP_SIZE_GIB}G" /swapfile
+        arch-chroot /mnt chmod 600 /swapfile
+        arch-chroot /mnt mkswap /swapfile
+      fi
+      echo '/swapfile none swap defaults 0 0' >> /mnt/etc/fstab
+      ;;
+    partition)
+      [ -n "$SWAP_PART" ] || fail "Swap mode is partition, but no swap partition was selected."
+      if [ "$SWAP_FORMAT" -eq 1 ]; then
+        mkswap "$SWAP_PART"
+      fi
+      uuid="$(blkid -s UUID -o value "$SWAP_PART")"
+      [ -n "$uuid" ] || fail "Could not determine the swap partition UUID for $SWAP_PART."
+      echo "UUID=$uuid none swap defaults 0 0" >> /mnt/etc/fstab
+      ;;
+    *)
+      fail "Unsupported swap mode: $SWAP_MODE"
+      ;;
+  esac
+}
+
+configure_grub_for_multiboot() {
+  local grub_default="/mnt/etc/default/grub"
+
+  if [ -f "$grub_default" ]; then
+    if grep -Eq '^[# ]*GRUB_DISABLE_OS_PROBER=' "$grub_default"; then
+      sed -i 's/^[# ]*GRUB_DISABLE_OS_PROBER=.*/GRUB_DISABLE_OS_PROBER=false/' "$grub_default"
+    else
+      echo 'GRUB_DISABLE_OS_PROBER=false' >> "$grub_default"
+    fi
+  fi
+}
+
+enable_services() {
+  log "Enabling system services"
+  arch-chroot /mnt systemctl enable NetworkManager bluetooth greetd fstrim.timer
+}
+
+install_bootloader() {
+  local disk="$1"
+  local mode="$2"
+
+  configure_grub_for_multiboot
+
+  log "Installing GRUB bootloader"
+  if [ "$mode" = "uefi" ]; then
+    arch-chroot /mnt grub-install --target=x86_64-efi --efi-directory=/boot/efi --bootloader-id="$UEFI_BOOTLOADER_ID"
+  else
+    [ -n "$disk" ] || fail "Missing boot disk for BIOS install."
+    arch-chroot /mnt grub-install --target=i386-pc "$disk"
+  fi
+  arch-chroot /mnt grub-mkconfig -o /boot/grub/grub.cfg
+}
+
+collect_partition_choices() {
+  FIRMWARE_MODE="$(detect_firmware_mode)"
+  INSTALL_MODE="$(pick_install_mode)"
+
+  case "$INSTALL_MODE" in
+    simple)
+      TARGET_DISK="$(pick_disk "Target disk to erase and install onto")"
+      BOOT_DISK="$TARGET_DISK"
+      ROOT_FS_TYPE="$(pick_filesystem "Root filesystem" "btrfs")"
+      SWAP_MODE="$(pick_swap_mode 0)"
+      if [ "$SWAP_MODE" = "file" ]; then
+        SWAP_SIZE_GIB="$(pick_swap_size)"
+      else
+        SWAP_SIZE_GIB=0
+      fi
+      ;;
+    custom)
+      SWAP_MODE="$(pick_swap_mode 1)"
+      if [ "$SWAP_MODE" = "file" ]; then
+        SWAP_SIZE_GIB="$(pick_swap_size)"
+      else
+        SWAP_SIZE_GIB=0
+      fi
+      collect_custom_layout
+      ;;
+    *)
+      fail "Unsupported install mode: $INSTALL_MODE"
+      ;;
+  esac
+}
+
+print_summary() {
+  echo
+  echo "Summary:"
+  echo "  Mode:        $INSTALL_MODE"
+  echo "  Firmware:    $FIRMWARE_MODE"
+
+  if [ "$INSTALL_MODE" = "simple" ]; then
+    echo "  Disk:        $TARGET_DISK"
+    echo "  Layout:      separate /boot + root"
+    [ "$FIRMWARE_MODE" = "uefi" ] && echo "  EFI:         1 GiB FAT32"
+    [ "$FIRMWARE_MODE" = "bios" ] && echo "  BIOS boot:   1 MiB BIOS boot partition"
+    echo "  /boot:       2 GiB ext4"
+    echo "  Root FS:     $ROOT_FS_TYPE"
+  else
+    echo "  Root part:   $ROOT_PART"
+    echo "  Root format: $ROOT_FORMAT"
+    echo "  Root FS:     $ROOT_FS_TYPE"
+    [ -n "$ROOT_SUBVOL" ] && echo "  Root subvol: $ROOT_SUBVOL"
+    echo "  /boot part:  $BOOT_PART"
+    echo "  /boot fmt:   $BOOT_FORMAT"
+    [ -n "$BOOT_FS_TYPE" ] && echo "  /boot FS:    $BOOT_FS_TYPE"
+    if [ "$FIRMWARE_MODE" = "uefi" ]; then
+      echo "  EFI part:    $EFI_PART"
+      echo "  EFI format:  $EFI_FORMAT"
+      echo "  UEFI ID:     $UEFI_BOOTLOADER_ID"
+    else
+      echo "  Boot disk:   $BOOT_DISK"
+    fi
+    if [ "$USE_SEPARATE_HOME" -eq 1 ]; then
+      echo "  /home part:  $HOME_PART"
+      echo "  /home fmt:   $HOME_FORMAT"
+      [ -n "$HOME_FS_TYPE" ] && echo "  /home FS:    $HOME_FS_TYPE"
+      [ -n "$HOME_SUBVOL" ] && echo "  /home subvol:$HOME_SUBVOL"
+    else
+      echo "  /home:       inside root filesystem"
+      [ -n "$ROOT_HOME_SUBVOL" ] && echo "  /home subvol:$ROOT_HOME_SUBVOL"
+    fi
+  fi
+
+  case "$SWAP_MODE" in
+    none)
+      echo "  Swap:        disabled"
+      ;;
+    file)
+      echo "  Swap:        swapfile (${SWAP_SIZE_GIB}GiB)"
+      ;;
+    partition)
+      echo "  Swap:        partition ($SWAP_PART)"
+      echo "  Swap format: $SWAP_FORMAT"
+      ;;
+  esac
+}
+
+confirm_partition_actions() {
+  echo
+  if [ "$INSTALL_MODE" = "simple" ]; then
+    confirm "Simple mode will wipe all data on $TARGET_DISK. Continue?" || fail "Installation cancelled."
+    return 0
+  fi
+
+  echo "Custom mode keeps the disk layout under your control."
+  [ "$ROOT_FORMAT" -eq 1 ] && echo "  - Root partition will be formatted:  $ROOT_PART"
+  [ "$BOOT_FORMAT" -eq 1 ] && echo "  - /boot partition will be formatted: $BOOT_PART"
+  [ "$EFI_FORMAT" -eq 1 ] && echo "  - EFI partition will be formatted:   $EFI_PART"
+  [ "$HOME_FORMAT" -eq 1 ] && echo "  - /home partition will be formatted: $HOME_PART"
+  [ "$SWAP_FORMAT" -eq 1 ] && echo "  - Swap partition will be formatted:  $SWAP_PART"
+
+  if [ "$FIRMWARE_MODE" = "bios" ] && [ -n "$BOOT_DISK" ]; then
+    if [ "$(disk_pttype "$BOOT_DISK")" = "gpt" ] && ! has_bios_boot_partition "$BOOT_DISK"; then
+      echo "  - Warning: $BOOT_DISK uses GPT but no BIOS boot partition was detected."
+      echo "    GRUB on BIOS+GPT needs a 1 MiB EF02 BIOS boot partition on the target disk."
+    fi
+  fi
+
+  echo
+  confirm "Proceed with this partition layout?" || fail "Installation cancelled."
+}
+
+main() {
+  local hostname username timezone locale keymap
+  local include_optional=0
+  local root_password user_password
+
+  require_root
+  require_files
+  require_commands
+
+  collect_partition_choices
+
+  while true; do
+    hostname="$(ask "Hostname" "hyprland")"
+    validate_hostname "$hostname" && break
+    echo "Hostname may only contain letters, numbers, and dashes." >&2
+  done
+
+  while true; do
+    username="$(ask "Username" "ymsl")"
+    validate_username "$username" && break
+    echo "Username must start with a lower-case letter or underscore." >&2
+  done
+
+  timezone="$(ask "Timezone" "Asia/Shanghai")"
+  locale="$(ask "Locale" "en_US.UTF-8")"
+  keymap="$(ask "Keymap" "us")"
+  if confirm "Install optional repo packages (currently ddcutil and qt6-wayland)?"; then
+    include_optional=1
+  fi
+
+  print_summary
+  echo "  Hostname:    $hostname"
+  echo "  Username:    $username"
+  echo "  Timezone:    $timezone"
+  echo "  Locale:      $locale"
+  echo "  Keymap:      $keymap"
+  echo "  Optional pk: $include_optional"
+
+  confirm_partition_actions
+
+  root_password="$(ask_secret "Root password")"
+  user_password="$(ask_secret "Password for $username")"
+
+  safe_unmount
+  if [ "$INSTALL_MODE" = "simple" ]; then
+    prepare_simple_layout "$TARGET_DISK" "$ROOT_FS_TYPE" "$FIRMWARE_MODE" "$(partition_suffix "$TARGET_DISK")"
+  else
+    prepare_custom_layout
+  fi
+
+  install_target_packages "$include_optional"
+  genfstab -U /mnt >> /mnt/etc/fstab
+  configure_identity "$hostname" "$timezone" "$locale" "$keymap"
+  copy_overlay
+  configure_users "$username" "$root_password" "$user_password"
+  configure_swap
+  enable_services
+  install_bootloader "$BOOT_DISK" "$FIRMWARE_MODE"
+
+  unset root_password user_password
+  sync
+  safe_unmount
+
+  echo
+  echo "Installation complete."
+  echo "You can reboot into the new system now."
+  echo "GRUB was configured with os-prober enabled for multi-system detection."
+  echo "Optional AUR packages are listed in:"
+  echo "  $ASSET_DIR/packages/aur-optional.txt"
+}
+
+main "$@"

@@ -1,0 +1,145 @@
+#!/usr/bin/env python3
+
+import json
+import sys
+from datetime import datetime
+from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
+
+
+HOME = Path.home()
+CACHE_DIR = HOME / ".cache" / "waybar"
+CACHE_FILE = CACHE_DIR / "copilot_quota.json"
+COPILOT_FILES = [
+    HOME / ".config" / "github-copilot" / "oauth.json",
+    HOME / ".config" / "github-copilot" / "apps.json",
+]
+ENDPOINT = "https://api.github.com/copilot_internal/user"
+
+
+def load_token() -> str | None:
+    for path in COPILOT_FILES:
+        if not path.exists():
+            continue
+        try:
+            data = json.loads(path.read_text())
+        except Exception:
+            continue
+        if not isinstance(data, dict):
+            continue
+        for value in data.values():
+            if not isinstance(value, dict):
+                continue
+            for key in ("oauth_token", "token", "access_token"):
+                token = value.get(key)
+                if token:
+                    return str(token)
+    return None
+
+
+def parse_timestamp(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return raw
+    return dt.strftime("%Y-%m-%d %H:%M UTC")
+
+
+def build_tooltip(plan: str | None, premium: dict, reset_at: str | None, from_cache: bool = False) -> str:
+    lines = ["GitHub Copilot"]
+    if premium.get("unlimited"):
+        lines.append("高级请求：无限制")
+    else:
+        remaining = premium.get("remaining")
+        if remaining is None:
+            remaining = premium.get("quota_remaining")
+        if remaining is not None:
+            if isinstance(remaining, float) and remaining.is_integer():
+                remaining = int(remaining)
+            lines.append(f"剩余额度：{remaining}")
+        percent_remaining = premium.get("percent_remaining")
+        if percent_remaining is not None:
+            lines.append(f"剩余比例：{percent_remaining}%")
+    if plan:
+        lines.append(f"套餐：{plan}")
+    if reset_at:
+        lines.append(f"重置时间：{reset_at}")
+    if from_cache:
+        lines.append("状态：缓存数据")
+    lines.append("左键：打开 GitHub Copilot 终端")
+    return "\n".join(lines)
+
+
+def default_payload(message: str) -> dict:
+    return {
+        "text": "GitHub Copilot",
+        "tooltip": f"GitHub Copilot\n{message}\n左键：打开 GitHub Copilot 终端",
+        "class": "copilot-quota-unavailable",
+    }
+
+
+def read_cache() -> dict | None:
+    if not CACHE_FILE.exists():
+        return None
+    try:
+        return json.loads(CACHE_FILE.read_text())
+    except Exception:
+        return None
+
+
+def write_cache(payload: dict) -> None:
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    CACHE_FILE.write_text(json.dumps(payload, ensure_ascii=False))
+
+
+def fetch_payload() -> dict:
+    token = load_token()
+    if not token:
+        return default_payload("未检测到 Copilot 登录信息")
+
+    request = Request(
+        ENDPOINT,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/json",
+            "User-Agent": "waybar-copilot-quota",
+        },
+    )
+    with urlopen(request, timeout=15) as response:
+        body = json.loads(response.read().decode())
+
+    premium = ((body.get("quota_snapshots") or {}).get("premium_interactions") or {})
+    tooltip = build_tooltip(
+        body.get("copilot_plan"),
+        premium,
+        parse_timestamp(body.get("quota_reset_date_utc")),
+    )
+    return {
+        "text": "GitHub Copilot",
+        "tooltip": tooltip,
+        "class": "copilot-quota-ok",
+    }
+
+
+def main() -> int:
+    try:
+        payload = fetch_payload()
+        write_cache(payload)
+    except (HTTPError, URLError, TimeoutError, OSError, ValueError, json.JSONDecodeError):
+        cached = read_cache()
+        if cached:
+            cached["tooltip"] = cached.get("tooltip", "GitHub Copilot") + "\n状态：缓存数据"
+            payload = cached
+        else:
+            payload = default_payload("额度信息暂不可用")
+
+    json.dump(payload, sys.stdout, ensure_ascii=False)
+    sys.stdout.write("\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

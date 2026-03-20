@@ -1,0 +1,2 @@
+# AUR packages are documented here only. The installer does not install them automatically.
+github-copilot-cli

@@ -1,0 +1,165 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+PATH="/usr/local/bin:$HOME/.local/bin:$PATH"
+WALLPAPER_DEFAULT="/usr/local/share/hyprland-iso/wallpapers/default.jpg"
+WALLPAPER_FALLBACK="$HOME/Pictures/Background/kame-house-dragon-5120x2880-25003.jpg"
+print_only=0
+
+if [ "${1-}" = "--print" ]; then
+  print_only=1
+fi
+
+start_if_missing() {
+  local bin="$1"
+  shift || true
+
+  if ! command -v "$bin" >/dev/null 2>&1; then
+    return 0
+  fi
+
+  if pgrep -xu "$USER" -x "$(basename "$bin")" >/dev/null 2>&1; then
+    return 0
+  fi
+
+  if [ "$print_only" -eq 1 ]; then
+    printf "%s" "$bin"
+    if [ "$#" -gt 0 ]; then
+      printf " %s" "$@"
+    fi
+    printf "\n"
+  else
+    "$bin" "$@" >/dev/null 2>&1 & disown || true
+  fi
+}
+
+stop_if_running() {
+  local name="$1"
+  local pids pid
+
+  pids="$(pgrep -xu "$USER" -x "$name" 2>/dev/null || true)"
+  [ -z "$pids" ] && return 0
+
+  while IFS= read -r pid; do
+    [ -z "$pid" ] && continue
+    if [ "$print_only" -eq 1 ]; then
+      echo "kill $pid"
+    else
+      kill "$pid" >/dev/null 2>&1 || true
+    fi
+  done <<< "$pids"
+}
+
+find_wallpaper() {
+  if [ -r "$WALLPAPER_DEFAULT" ]; then
+    printf "%s\n" "$WALLPAPER_DEFAULT"
+    return 0
+  fi
+
+  if [ -r "$WALLPAPER_FALLBACK" ]; then
+    printf "%s\n" "$WALLPAPER_FALLBACK"
+    return 0
+  fi
+
+  return 1
+}
+
+if [ "$print_only" -eq 0 ]; then
+  dbus-update-activation-environment --systemd --all >/dev/null 2>&1 || true
+  systemctl --user import-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP QT_IM_MODULE GTK_IM_MODULE XMODIFIERS SDL_IM_MODULE INPUT_METHOD >/dev/null 2>&1 || true
+fi
+
+set_laptop_backlight() {
+  if ! command -v brightnessctl >/dev/null 2>&1; then
+    return 0
+  fi
+
+  if [ "$print_only" -eq 1 ]; then
+    echo "brightnessctl set 65%"
+  else
+    brightnessctl set 65% >/dev/null 2>&1 || true
+  fi
+}
+
+set_external_ddc_brightness() {
+  local value="$1"
+  local bus
+
+  if ! command -v ddcutil >/dev/null 2>&1; then
+    return 0
+  fi
+
+  while IFS= read -r bus; do
+    [ -z "$bus" ] && continue
+    if [ "$print_only" -eq 1 ]; then
+      echo "ddcutil setvcp 10 $value --bus=$bus"
+    else
+      ddcutil setvcp 10 "$value" --bus="$bus" >/dev/null 2>&1 || true
+    fi
+  done < <(ddcutil detect 2>/dev/null | awk '/I2C bus:/ { bus=$NF; sub(".*/i2c-", "", bus); print bus }' | sort -u)
+}
+
+start_polkit_agent() {
+  local agent
+
+  for agent in \
+    /usr/lib/polkit-kde-authentication-agent-1 \
+    /usr/lib/polkit-gnome/polkit-gnome-authentication-agent-1 \
+    /usr/bin/lxqt-policykit-agent \
+    /usr/lib/mate-polkit/polkit-mate-authentication-agent-1
+  do
+    [ -x "$agent" ] || continue
+
+    if pgrep -xu "$USER" -x "$(basename "$agent")" >/dev/null 2>&1 || \
+       pgrep -xu "$USER" -f "$agent" >/dev/null 2>&1
+    then
+      return 0
+    fi
+
+    if [ "$print_only" -eq 1 ]; then
+      echo "$agent"
+    else
+      "$agent" >/dev/null 2>&1 & disown || true
+    fi
+    return 0
+  done
+}
+
+set_wallpaper() {
+  local wallpaper=""
+
+  wallpaper="$(find_wallpaper 2>/dev/null || true)"
+  if [ -z "$wallpaper" ]; then
+    start_if_missing hyprpaper
+    return 0
+  fi
+
+  if command -v swww-daemon >/dev/null 2>&1 && command -v swww >/dev/null 2>&1; then
+    if [ "$print_only" -eq 1 ]; then
+      echo "swww-daemon"
+      echo "swww img $wallpaper --transition-type none"
+    else
+      if ! pgrep -xu "$USER" -x swww-daemon >/dev/null 2>&1; then
+        swww-daemon >/dev/null 2>&1 & disown || true
+        sleep 1
+      fi
+      swww img "$wallpaper" --transition-type none >/dev/null 2>&1 || true
+      stop_if_running hyprpaper
+    fi
+    return 0
+  fi
+
+  start_if_missing hyprpaper
+}
+
+start_polkit_agent
+set_laptop_backlight
+set_external_ddc_brightness 70
+
+start_if_missing fcitx5
+start_if_missing waybar
+start_if_missing mako
+start_if_missing nm-applet --indicator
+start_if_missing blueman-applet
+set_wallpaper
+start_if_missing hypridle

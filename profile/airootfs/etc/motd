@@ -1,0 +1,14 @@
+Hyprland Arch ISO
+=================
+
+This live image is intended to install a portable Arch Linux + Hyprland setup.
+
+Quick start:
+  1. Make sure the network is up.
+  2. Run: hyprland-iso-installer
+
+Optional repo packages:
+  /usr/local/share/hyprland-iso/packages/target-optional.x86_64
+
+Optional AUR reference:
+  /usr/local/share/hyprland-iso/packages/aur-optional.txt
